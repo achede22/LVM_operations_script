@@ -3,11 +3,17 @@
 #Hernán De León
 
 NUMARGS=$#
-OPTION="$1"
+DRY_RUN=0
+ARGS=()
+for arg in "$@"; do
+    if [[ "$arg" = "--dry-run" ]]; then DRY_RUN=1; else ARGS+=("$arg"); fi
+done
+OPTION="${ARGS[0]}"
+# Device root, overridable only so the reduce flow can be tested without real disks.
+DEVROOT="${LVM_DEV_ROOT:-/dev}"
 
 VOLUMEGROUP="0"
 FREEVG="0"
-DUMPPATH="/recovery"
 
 #Colors
 red=$'\e[1;31m'
@@ -19,225 +25,119 @@ cyn=$'\e[1;36m'
 end=$'\e[0m'
 
 
-LVreduce(){
-
-    printf " $cyn The actual FREE space inside $VOLUMEGROUP is:  $end"
-    vgs --units m | grep $VOLUMEGROUP | awk '{print $7}'
-   
-    printf "\n\n $cyn Available Logical Volumes inside $VOLUMEGROUP are: \n $end"
-   
-    printf "LV       LSize\n"
-    lvs | grep $VOLUMEGROUP | awk {'print $1 "    " $4'}
-  
-    printf "\n $cyn Insert the LV Name: $end "
-    read VOLUMENAME
-
-  #check if Volume Name exist
-    lvdisplay | grep 'LV Name' | grep $VOLUMENAME || clear
-    lvdisplay | grep 'LV Name' | grep $VOLUMENAME || printf "\n\nLogical Volume does not exist inside $VOLUMEGROUP, please put another name:  \n\n\n\n" 
-    lvdisplay | grep 'LV Name' | grep $VOLUMENAME || LVreduce
-        
-    USED=$(df -h | grep $VOLUMENAME | awk '{print $3}')
-    AVAILABLE=$(df -h | grep $VOLUMENAME | awk '{print $4}')
-   
-  ###
- 
-    #LOGICAL VOLUME PATH = /dev/VolumeGroup/Volumename
-    DEV="/dev/$VOLUMEGROUP/$VOLUMENAME"
-  
-    # equivale a 
-    #DEVICE MAPPER LV PATH = /dev/mapper/VolumeGroup-Volumename 
-    DEV_MAP="/dev/mapper/$VOLUMEGROUP-$VOLUMENAME"
-  
-    #PHYSICAL DEVICE PATH = /dev/mapper/VolumeGroup-Volumename 
-    # PV_DEV=$(/dev/sdb1) 
-  
-    clear
-  
-    # exit if the device is not mounted  
-        mount | grep $VOLUMENAME || printf "$red \n\n The selcted device is not mounted." &&
-        mount | grep $VOLUMENAME || printf "$red Please MOUNT $VOLUMENAME before run this script \n\n." &&
-        lsblk | grep $VOLUMENAME | grep SWAP || mount | grep $VOLUMENAME || exit 0 
-        clear
-        
-    ###### GET THE PARTITION TYPE ! SWAP - EXT4 - XFS 
-    #swap or no swap
-    lsblk | grep $VOLUMENAME | grep SWAP && TYPE="swap"
-
-    if [[ "$TYPE" = "swap" ]]; then
-        clear
-        printf "$yel The device is mounted as SWAP $end"
-        USED=$(lvdisplay $VOLUMEGROUP/$VOLUMENAME | grep Size | awk '{print $3}')
-        printf "\n $cyn Insert the final size that you want to achieve in $VOLUMENAME"
-        printf "\n $yel Please also type the letter
-            $blu m $end or $blu G $end : "   
-            read NEWSIZE
-    else   
-        
-        # GET MOUNT POINT
-        MOUNTPOINT=$(df | grep "$VOLUMENAME" | awk '{print $6}')
-        
-        #GET PARTITION TYPE 
-        type=$(mount | grep $MOUNTPOINT | awk '{printf $5}')
-        df -h | grep --color Used &&  
-        df -h | grep $VOLUMENAME | grep --color "$USED"
-        
-          printf "\n $cyn Partition type is $type "
-          printf "\n $cyn Insert the final size that you want to achieve in $VOLUMENAME"
-          printf "\n $yel Should be more than used $USED, also type the letter
-            $blu m $end or $blu G $end : "   
-            read NEWSIZE
-    fi
-   
- #    check required size 
- #    if [ $USED -gt $NEWSIZE ]; then
- #       echo "The final scope $NEWSIZE is smaller than $USED, that is acctually used by $VOLUMENAME "
- #       LVreduce
- #   fi   
-
+# ---------------------------------------------------------------- helpers
+fail(){
+    printf '%s%s%s\n' "$red" "$*" "$end" >&2
+    exit 1
 }
 
-
-
-generate_dump(){ 
-    ## Generate dump from existing filesystem
-
-    ##################################################install required
-
-    printf "\n $mag Creating Dump path in $DUMPPATH $end"
-
-    if [ ! -d "$DUMPPATH" ]; then
-      mkdir -p $DUMPPATH && printf "\n $mag Creating Dump path in $DUMPPATH $end"
+# Run a command, or only print it when --dry-run is active.
+run(){
+    if [[ "$DRY_RUN" = "1" ]]; then
+        printf '%s[dry-run]%s %s\n' "$yel" "$end" "$*"
+        return 0
     fi
+    "$@"
+}
 
-    DUMMPATH=$("$DUMPPATH"/"$VOLUMENAME"_FILESYSTEM_DUMP_`date +%F`.dump)
+# 10, 10g, 512M -> only digits followed by m/M/g/G
+valid_size(){ [[ "$1" =~ ^[0-9]+[mMgG]$ ]]; }
 
-    printf "The mount point of $VOLUMENAME is $MOUNTPOINT "
+to_mib(){
+    local n="${1%[mMgG]}" unit="${1: -1}"
+    case "$unit" in
+        g|G) echo $(( n * 1024 )) ;;
+        *)   echo "$n" ;;
+    esac
+}
 
-  #ext4 - xfs health check
-   if [[ "$TYPE" = "ext4" ]]; then
-                
-            printf "\n $mag Installing required dump \n " 
+# ---------------------------------------------------------------- reduce
+reduce_swap(){
+    local uuid
+    printf '\n%s SWAP holds no data: it will be turned off, shrunk and re-created. %s\n' "$yel" "$end"
+    uuid=$(blkid -s UUID -o value "$DEV")
+    are_you_sure
+    run swapoff "$DEV" || fail "swapoff failed, nothing was changed."
+    run lvreduce --yes -L "$NEWSIZE" "$DEV" || fail "lvreduce failed. $DEV is still OFF, run: swapon $DEV"
+    # keep the old UUID so /etc/fstab entries that use it keep working
+    run mkswap -U "$uuid" "$DEV"
+    run swapon "$DEV"
+}
 
-            # REDHAT xfsdump -I || yum -y install xfsdump >/dev/null 2>&1
-            #SUSE zypper
-                xfsdump -I || zypper install dump
-            
-                if [ $? -eq 0 ]; then
-                echo "Package xfsdump exist \n $end"
-                else
-                echo " $red Canceling as cannot install dump $end"
-                exit 1
-                fi
-                
-                dump -0uf $DUMPPATH $DEV_MAP
-      
-                if [ $? -eq 0 ]; then
-                echo "$grn Succesful dump generated  at "$DUMPPATH"/"$VOLUMENAME"_FILESYSTEM_DUMP.dump $end"
-                else
-                echo "$red Canceling, dump incorrect $end"
-                exit 1
-                fi
-   else  if [[ "$TYPE" = "xfs" ]]; then
-      
-      
-            printf "\n $mag Installing required xfsdump \n " 
+reduce_ext4(){
+    local mountpoint used_mib new_mib cur_mib min_mib
+    mountpoint=$(findmnt -rn -S "$DEV" -o TARGET | head -n1)
+    [[ -n "$mountpoint" ]] || fail "$DEV is not mounted. Mount it first: the used space is needed to size the reduction safely."
 
-            # REDHAT 
-            xfsdump -I || yum -y install xfsdump >/dev/null 2>&1
-            #SUSE - zypper xfsdump -I || zypper install xfsdump
-            
-                if [ $? -eq 0 ]; then
-                echo "Package xfsdump exist \n $end"
-                else
-                echo " $red Canceling as cannot install xfsdump $end"
-                exit 1
-                fi
-                
-                 xfsdump -J - $MOUNTPOINT > $DUMPPATH >/dev/null 2>&1
-                if [ $? -eq 0 ]; then
-                echo "$grn Succesful dump generated  at "$DUMPPATH"/"$VOLUMENAME"_FILESYSTEM_DUMP.dump $end"
-                else
-                echo "$red Canceling, dump incorrect $end"
-                exit 1
-                fi
+    used_mib=$(df -BM --output=used "$mountpoint" | tail -n1 | tr -dc '0-9')
+    new_mib=$(to_mib "$NEWSIZE")
+    cur_mib=$(lvs --noheadings --units m --nosuffix -o lv_size "$DEV" | tr -d ' ' | cut -d. -f1)
+    # never go below used space + 10% + 64 MiB
+    min_mib=$(( used_mib + used_mib / 10 + 64 ))
 
-  
-         fi
-   fi
-   
-   
- }
+    (( new_mib < cur_mib )) || fail "The new size (${new_mib}M) must be smaller than the current one (${cur_mib}M). Use --lvextend to grow."
+    (( new_mib >= min_mib )) || fail "Too small: $mountpoint uses ${used_mib}M. The minimum allowed is ${min_mib}M (used + 10% + 64M)."
 
-
-resize_force_umount(){
- ## Umount current filesystem
-    
-  printf "\n $yel The used space in $VOLUMENAME is $USED Used and the size scope is $NEWSIZE \n"
-
-  #ext4 - xfs health check
-   if [[ "$TYPE" = "ext4" ]]; then
-       fsck -f $DEV || printf "$red The device selected has errors.\n $end" && exit 1
-   else  if [[ "$TYPE" = "xfs" ]]; then
-       xfs_check $DEV fsck -f $DEV || printf "$red The device selected has errors.\n $end" && exit 1
-         fi
-   fi
-   
-  
-  printf " $yel We are about to umount, reduce and mount the $VOLUMENAME in $MOUNTPOINT $end \n "
+    printf '\n%s %s (ext4) mounted on %s: %sM used, %sM -> %sM %s\n' "$cyn" "$DEV" "$mountpoint" "$used_mib" "$cur_mib" "$new_mib" "$end"
+    printf '%s Make sure you have a BACKUP. A mistake here destroys data. %s\n' "$red" "$end"
     are_you_sure
 
-    fuser -ck $MOUNTPOINT && >/dev/null 2>&1 
-    umount $MOUNTPOINT >/dev/null 2>&1
-     if [ $? -eq 0 ]; then
-      printf "$grn Succesful umount $end \n\n"
-     else
-      printf "$red Unsuccesful umount.\n"
-      printf " trying to remount the $VOLUMENAME in $MOUNTPOINT $end "
-      mount $DEV $MOUNTPOINT  #To try to remount if issue
-      df | grep $DEV_MAP | awk '{print $6}' &&  printf "$grn Succesfully Re-mounted $end \n\n"
-      exit 1 
-     fi
+    # never kill processes: if something is using the mount, stop here
+    if fuser -m "$mountpoint" >/dev/null 2>&1; then
+        fuser -vm "$mountpoint"
+        fail "$mountpoint is busy. Stop those processes and run again, nothing was changed."
+    fi
+
+    run umount "$mountpoint" || fail "umount failed, nothing was changed."
+
+    # filesystem first, logical volume after. On any failure, put the mount back.
+    if ! run e2fsck -f "$DEV"; then
+        run mount "$DEV" "$mountpoint"
+        fail "e2fsck reported problems, nothing was shrunk."
+    fi
+    if ! run resize2fs "$DEV" "${new_mib}M"; then
+        run mount "$DEV" "$mountpoint"
+        fail "resize2fs failed, the logical volume was NOT reduced."
+    fi
+    if ! run lvreduce --yes -L "${new_mib}M" "$DEV"; then
+        run mount "$DEV" "$mountpoint"
+        fail "lvreduce failed. The filesystem is smaller than the volume, which is harmless; it was re-mounted."
+    fi
+    run e2fsck -f "$DEV"
+    run mount "$DEV" "$mountpoint" || fail "Reduced, but could not re-mount $DEV on $mountpoint."
+    printf '%s Done: %s is now %sM and mounted on %s. %s\n' "$grn" "$DEV" "$new_mib" "$mountpoint" "$end"
 }
 
-## Destroy previous filesystem
-# resize_destroy_lvm(){
-#    printf "$yel Removing previous filesystem $end "
-# lvremove -f $DEV  >/dev/null 2>&1
-#  if [ $? -ne 0 ]; then
-#   printf "$red Error on removal. Please check $VOLUMENAME status . $end"
-#   lvdisplay $VOLUMENAME
-#   exit 1
-#  fi
-#}
+LVreduce(){
+    [[ "$DRY_RUN" = "1" || "$EUID" -eq 0 ]] || fail "Run as root, or add --dry-run to only preview."
 
-## Check that there-s enought space free on the volumegrup previous to create any new per requirement
+    printf '\n\n%s Shrinking a logical volume destroys the data on it if the filesystem is not\n' "$red"
+    printf ' reduced first. This script does it in the right order, only for ext4 and swap.\n'
+    printf ' XFS cannot be shrunk at all (use xfsdump/xfsrestore onto a smaller volume). %s\n\n' "$end"
+    are_you_sure
 
-LVreduce2(){
+    check_vg_free_space
 
-    # mountpoint
-    printf "The used space in $VOLUMENAME is $USED and the Available is $AVAILABLE \n"
-                
-    #ext4 - xfs health check
-   if [[ "$TYPE" = "ext4" ]]; then
-       fsck -f $DEV || printf "$red The device selected has errors.\n $end" && exit 1
-   else  if [[ "$TYPE" = "xfs" ]]; then
-       xfs_check $DEV fsck -f $DEV || printf "$red The device selected has errors.\n $end" && exit 1
-         fi
-   fi
-   
-   
-               # e2fsck -f $DEV &&
-               # resize2fs $DEV $NEWSIZE &&  
-               # fsck -f $DEV && 
-                lvreduce --size $NEWSIZE $DEV
-                mount $DEV_MAP $MOUNTPOINT 
-                lvdisplay $VOLUMEGROUP/$VOLUMENAME
-                printf "\n The used space in $VOLUMENAME is $USED Used and the Available is $AVAILABLE \n"
-                printf  "\n --> NEW $VOLUMENAME size"
-                lvdisplay $DEV | grep "LV Size"
-                df | grep $DEV_MAP | awk '{print $6}' &&  printf "$grn Succesfully Re-mounted $end \n\n"
-                
+    printf '\n%s Available Logical Volumes inside %s: %s\n' "$cyn" "$VOLUMEGROUP" "$end"
+    lvs --noheadings -o lv_name,lv_size "$VOLUMEGROUP"
+
+    printf '\n%s Insert the LV Name: %s' "$cyn" "$end"
+    read -r VOLUMENAME
+    DEV="$DEVROOT/$VOLUMEGROUP/$VOLUMENAME"
+    [[ -e "$DEV" ]] || fail "Logical Volume $DEV does not exist."
+
+    FSTYPE=$(lsblk -no FSTYPE "$DEV" | head -n1)
+
+    printf '%s Insert the FINAL size (digits followed by m or G, e.g. 500m or 10G): %s' "$cyn" "$end"
+    read -r NEWSIZE
+    valid_size "$NEWSIZE" || fail "Invalid size '$NEWSIZE'. Use digits followed by m or G."
+
+    case "$FSTYPE" in
+        swap) reduce_swap ;;
+        ext4) reduce_ext4 ;;
+        xfs)  fail "XFS cannot be shrunk. Back it up with xfsdump, create a smaller LV and restore with xfsrestore." ;;
+        *)    fail "Unsupported or unknown filesystem '${FSTYPE:-none}'. Only ext4 and swap can be reduced." ;;
+    esac
 }
 
 
@@ -324,19 +224,6 @@ LVcreate(){
 }
 
    
-
-
-cleandumps(){
-    ## Restore lvm data
-
-    cat $DUMPPATH/FILESYSTEM_DUMP.dump | xfsrestore -J - $MOUNTPOINT >/dev/null 2>&1
-    if [ $? -eq 0 ]; then
-        echo "Dump restore succesful"
-        rm -rf $DUMPPATH/FILESYSTEM_DUMP.dump
-    else
-        echo "Dump generation incorrect"
-    fi
-}
 
 
 mountpoint(){
@@ -504,47 +391,11 @@ case "$OPTION" in
     lvdisplay $DEV | grep "LV Size"
     ;;
    
-    --lvreduceTEST) #COMMENTED FOR TEST, 
-        clear 
-        STEP="lvreduce"
-        
-        printf " \n\n\n $red  Shrinking a logical volume is likely to destroy any filesystem
-located on that volume if you do not make appropriate preparations. 
-If you want to preserve existing files then you will need to: 
-\n   1. Reduce the size of the filesystem by the required amount, then
-\n   2. Reduce the size of the underlying block device (the logical volume) 
-      to match that of the filesystem. 
-          
-This script will support you to reduce a Logical Volume safetly. $end \n\n "
-        are_you_sure
+    --lvreduce|--reduce)
         clear
-        check_vg_free_space
-        LVreduce 
-        
-        if [[ "$TYPE" = "swap" ]]; then
-            printf "There is no data in a SWAP partition"
-            swapoff $DEV
-            lvreduce --size $NEWSIZE $DEV
-            mkswap $DEV
-            swapon $DEV
-            
-            else
-                generate_dump
-                resize_force_umount
-                LVreduce2
-            fi
-          
-          
-     ;;
-     
-    --cleandumps)
-    check_vg_free_space
-    
-      printf " $yel We are about to delete the dump file in "$DUMPPATH"/"$VOLUMENAME"_FILESYSTEM_DUMP.dump  "
-      are_you_sure
-      resize_destroy_lvm
-    
+        LVreduce
     ;;
+
   --help)
      echo -en "\e[1mSelected option $OPTION is not valid \033[0m\n"
      menu_help
@@ -566,7 +417,7 @@ menu_help(){
  \e[94m --lvcreate :\033[0m Create an LVM device that belongs to the provided volumegroup to an specific size.
  \e[94m --lvextend :\033[0m Resize the provided LUN to a bigger size.
  \e[94m --swapfile :\033[0m Create a swapfile from an existing Logical Volume
- \e[94m --cleandumps :\033[0m Clean all dumps. Used in case of not enought space available.
+ \e[94m --lvreduce :\033[0m Shrink an ext4 or swap Logical Volume safely (alias --reduce). Add \e[94m--dry-run\033[0m to only preview.
 
 
 \e[1m Reminder :\033[0m
