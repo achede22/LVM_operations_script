@@ -13,7 +13,17 @@ HD 2018
 --swapfile: Mount an existing Logical Volume as SWAP.
 
 
-Reduce swap, xfs or ext4 Logical Volume feature is under development and rarely needed.
+--lvreduce (alias --reduce): Shrink an ext4 or swap Logical Volume. Add `--dry-run` to print every command without running it.
+
+Reducing is destructive if done in the wrong order, so the script:
+- shrinks the filesystem first (`e2fsck`, then `resize2fs`) and the Logical Volume after (`lvreduce`);
+- refuses a size smaller than the used space + 10% + 64 MiB, or one that is not smaller than the current size;
+- stops if the mount point is busy (it never kills processes);
+- puts the filesystem back if any step fails, and keeps the swap UUID when it re-creates swap.
+
+**XFS cannot be shrunk** (Red Hat closed the request as WONTFIX). The script refuses it; back it up with `xfsdump`, create a smaller volume and restore with `xfsrestore`. Always have a backup before reducing.
+
+Run the tests (no real disk is touched; commands are stubbed): `bash tests/test_reduce.sh`
 
  
 # LVM Reminder 
